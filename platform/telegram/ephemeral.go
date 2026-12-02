@@ -4,6 +4,8 @@ import (
 	"context"
 	"fmt"
 	"log/slog"
+	"sort"
+	"strconv"
 	"strings"
 
 	"github.com/chenhg5/cc-connect/core"
@@ -19,6 +21,12 @@ type ephemeralEditor interface {
 }
 
 var _ ephemeralEditor = (*tgbot.Bot)(nil)
+
+type commandDeleter interface {
+	DeleteMyCommands(ctx context.Context, params *tgbot.DeleteMyCommandsParams) (bool, error)
+}
+
+var _ commandDeleter = (*tgbot.Bot)(nil)
 
 // ephemeralPreviewHandle tracks an editable ephemeral message in a group chat.
 type ephemeralPreviewHandle struct {
@@ -65,6 +73,35 @@ func ephemeralCommandDescription(cmd string) string {
 
 func (p *Platform) isEphemeralCommand(cmd string) bool {
 	return p != nil && cmd != "" && p.ephemeralCmdSet[cmd]
+}
+
+func (p *Platform) effectiveEphemeralFrom() string {
+	if p == nil {
+		return ""
+	}
+	if p.ephemeralCommandsFrom != "" {
+		return p.ephemeralCommandsFrom
+	}
+	return p.commandsFrom
+}
+
+func parseNumericAllowIDs(raw string) (ids []int64, wildcard bool) {
+	seen := make(map[int64]bool)
+	for _, part := range strings.Split(raw, ",") {
+		part = strings.TrimSpace(part)
+		if part == "" {
+			continue
+		}
+		if part == "*" {
+			return nil, true
+		}
+		if id, err := strconv.ParseInt(part, 10, 64); err == nil && !seen[id] {
+			seen[id] = true
+			ids = append(ids, id)
+		}
+	}
+	sort.Slice(ids, func(i, j int) bool { return ids[i] < ids[j] })
+	return ids, false
 }
 
 // parseBotCommand extracts a leading /command[@bot] and its arguments.

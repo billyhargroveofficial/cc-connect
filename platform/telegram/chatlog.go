@@ -6,6 +6,7 @@ import (
 	"log/slog"
 	"os"
 	"path/filepath"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -106,6 +107,18 @@ func newChatLog(opts map[string]any) (*chatLog, error) {
 
 func (cl *chatLog) chatAllowed(chatID int64) bool {
 	return cl == nil || cl.allowChats == nil || cl.allowChats[chatID]
+}
+
+func (cl *chatLog) allowedChatIDs() []int64 {
+	if cl == nil || len(cl.allowChats) == 0 {
+		return nil
+	}
+	ids := make([]int64, 0, len(cl.allowChats))
+	for id := range cl.allowChats {
+		ids = append(ids, id)
+	}
+	sort.Slice(ids, func(i, j int) bool { return ids[i] < ids[j] })
+	return ids
 }
 
 type chatLogEntry struct {

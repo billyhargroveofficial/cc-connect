@@ -126,6 +126,7 @@ type Platform struct {
 	noCommandMenu         bool   // command_menu = false
 	mentionOnly           bool   // mention_only = true: only @botname wakes the bot in groups
 	commandsFrom          string // commands_from: only these user IDs may run /commands; others are dropped silently
+	ephemeralCommandsFrom string // ephemeral_commands_from: restricts ephemeral_commands (falls back to commands_from)
 	topicSidebar          bool   // topic_sidebar = true: enable topics + sidebar via SetMySettings (Bot API 10.5)
 	ephemeralCommands     []string
 	ephemeralCmdSet       map[string]bool
@@ -214,6 +215,7 @@ func New(opts map[string]any) (core.Platform, error) {
 
 	mentionOnly, _ := opts["mention_only"].(bool)
 	commandsFrom, _ := opts["commands_from"].(string)
+	ephemeralCommandsFrom, _ := opts["ephemeral_commands_from"].(string)
 	topicSidebar, _ := opts["topic_sidebar"].(bool)
 	ephRaw, _ := opts["ephemeral_commands"].(string)
 	ephemeralCommands, ephemeralCmdSet := parseEphemeralCommands(ephRaw)
@@ -221,6 +223,7 @@ func New(opts map[string]any) (core.Platform, error) {
 	return &Platform{
 		mentionOnly:           mentionOnly,
 		commandsFrom:          strings.TrimSpace(commandsFrom),
+		ephemeralCommandsFrom: strings.TrimSpace(ephemeralCommandsFrom),
 		topicSidebar:          topicSidebar,
 		ephemeralCommands:     ephemeralCommands,
 		ephemeralCmdSet:       ephemeralCmdSet,
@@ -608,8 +611,9 @@ func (p *Platform) handleMessage(ctx context.Context, msg *models.Message) {
 	botName := p.botUsername()
 
 	// Bot API 10.3+ ephemeral messages: never log into chatLog, bypass
-	// mention_only and commands_from ONLY for configured ephemeral_commands,
-	// isolate session per user, and send an immediate ephemeral placeholder.
+	// mention_only for configured ephemeral_commands (respecting
+	// ephemeral_commands_from, falling back to commands_from), isolate session
+	// per user, and send an immediate ephemeral placeholder.
 	if msg.EphemeralMessageID != 0 {
 		if p.chatLog.ignored(msg.From.ID) {
 			slog.Info("telegram: ephemeral message from ignored user dropped", "chat", msg.Chat.ID, "user", msg.From.ID)
@@ -620,6 +624,10 @@ func (p *Platform) handleMessage(ctx context.Context, msg *models.Message) {
 			if !cmdDirected {
 				return
 			}
+			if allow := p.effectiveEphemeralFrom(); allow != "" && !core.AllowList(allow, userID) {
+				slog.Info("telegram: ephemeral command from unauthorized user dropped", "chat", msg.Chat.ID, "user", msg.From.ID, "cmd", cmd)
+				return
+			}
 		} else {
 			directed := !isGroup || p.groupReplyAll || p.isDirectedAtBot(msg)
 			if !directed {
@@ -628,6 +636,10 @@ func (p *Platform) handleMessage(ctx context.Context, msg *models.Message) {
 			}
 			if p.commandsFrom != "" && isCommand(msg) && !core.AllowList(p.commandsFrom, userID) {
 				slog.Info("telegram: ephemeral command from non-admin dropped", "chat", msg.Chat.ID, "user", msg.From.ID)
+				return
+			}
+			if p.ephemeralCommandsFrom != "" && !core.AllowList(p.ephemeralCommandsFrom, userID) {
+				slog.Info("telegram: ephemeral message from unauthorized user dropped", "chat", msg.Chat.ID, "user", msg.From.ID)
 				return
 			}
 		}
@@ -2123,6 +2135,39 @@ func (p *Platform) registerEphemeralCommands(ctx context.Context, bot telegramBo
 			Description: ephemeralCommandDescription(cmd),
 			IsEphemeral: true,
 		})
+	}
+	allow := p.effectiveEphemeralFrom()
+	userIDs, wildcard := parseNumericAllowIDs(allow)
+	if allow != "" && !wildcard {
+		if deleter, ok := bot.(commandDeleter); ok {
+			if _, err := deleter.DeleteMyCommands(ctx, &tgbot.DeleteMyCommandsParams{
+				Scope: &models.BotCommandScopeAllGroupChats{},
+			}); err != nil {
+				return fmt.Errorf("telegram: deleteMyCommands (all_group_chats) failed: %w", err)
+			}
+		}
+		var groupChatIDs []int64
+		for _, id := range p.chatLog.allowedChatIDs() {
+			if id < 0 {
+				groupChatIDs = append(groupChatIDs, id)
+			}
+		}
+		if len(userIDs) == 0 || len(groupChatIDs) == 0 {
+			slog.Warn("telegram: ephemeral_commands restricted by allow-list without numeric group chats/users; skipping group menu registration", "allow", allow)
+			return nil
+		}
+		for _, chatID := range groupChatIDs {
+			for _, userID := range userIDs {
+				if _, err := bot.SetMyCommands(ctx, &tgbot.SetMyCommandsParams{
+					Commands: ephCmds,
+					Scope:    &models.BotCommandScopeChatMember{ChatID: chatID, UserID: userID},
+				}); err != nil {
+					return fmt.Errorf("telegram: setMyCommands (ephemeral chat=%d user=%d) failed: %w", chatID, userID, err)
+				}
+			}
+		}
+		slog.Info("telegram: registered member-scoped ephemeral commands", "count", len(ephCmds), "chats", len(groupChatIDs), "users", len(userIDs))
+		return nil
 	}
 	if _, err := bot.SetMyCommands(ctx, &tgbot.SetMyCommandsParams{
 		Commands: ephCmds,

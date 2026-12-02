@@ -40,6 +40,9 @@ type stubBot105 struct {
 
 	setCommandsCalls []*tgbot.SetMyCommandsParams
 	setCommandsErr   error
+
+	deleteCommandsCalls []*tgbot.DeleteMyCommandsParams
+	deleteCommandsErr   error
 }
 
 func newStubBot105() *stubBot105 {
@@ -128,6 +131,17 @@ func (b *stubBot105) SetMyCommands(ctx context.Context, params *tgbot.SetMyComma
 		return false, err
 	}
 	return b.stubTelegramBot.SetMyCommands(ctx, params)
+}
+
+func (b *stubBot105) DeleteMyCommands(_ context.Context, params *tgbot.DeleteMyCommandsParams) (bool, error) {
+	b.mu105.Lock()
+	b.deleteCommandsCalls = append(b.deleteCommandsCalls, params)
+	err := b.deleteCommandsErr
+	b.mu105.Unlock()
+	if err != nil {
+		return false, err
+	}
+	return true, nil
 }
 
 func TestRichPlatform_OptionsAndCapabilities(t *testing.T) {

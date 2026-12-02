@@ -65,6 +65,7 @@ type richPlatform struct {
 	maxLength         int      // rich_max_length: cut longer replies at a paragraph boundary (runes, footer kept)
 	draftStream       bool     // rich_draft_stream: Bot API 10.5 SendRichMessageDraft in private chats
 	toolDetails       bool     // rich_tool_details: prepend collapsed <details> of completed tools on final reply
+	widgetsEnabled    bool     // rich_widgets: Bot API 10.4 SendWidget for ```telegram-widget``` blocks in private chats
 	progressStyle     string   // preserves "card" when configured on telegram-rich
 	keepaliveInterval time.Duration
 
@@ -98,6 +99,7 @@ func NewRich(opts map[string]any) (core.Platform, error) {
 	rp.noDetails, _ = opts["rich_no_details"].(bool)
 	rp.draftStream, _ = opts["rich_draft_stream"].(bool)
 	rp.toolDetails, _ = opts["rich_tool_details"].(bool)
+	rp.widgetsEnabled, _ = opts["rich_widgets"].(bool)
 	if v, ok := opts["progress_style"].(string); ok && strings.EqualFold(strings.TrimSpace(v), "card") {
 		rp.progressStyle = "card"
 	}
@@ -266,6 +268,9 @@ func (r *richPlatform) Send(ctx context.Context, rctx any, content string) error
 			_, err = deliverEphemeral(ctx, bot, rc, true, content, r.richEditMarkdown(content), nil)
 			return err
 		}
+		if r.deliverWithWidgets(ctx, rc, content, 0) {
+			return nil
+		}
 		content = r.prependDraftToolsIfNeeded(rc, content)
 		if r.sendRich(ctx, rc, content, 0) != nil {
 			return nil
@@ -283,6 +288,9 @@ func (r *richPlatform) Reply(ctx context.Context, rctx any, content string) erro
 			}
 			_, err = deliverEphemeral(ctx, bot, rc, true, content, r.richEditMarkdown(content), nil)
 			return err
+		}
+		if r.deliverWithWidgets(ctx, rc, content, rc.messageID) {
+			return nil
 		}
 		content = r.prependDraftToolsIfNeeded(rc, content)
 		if r.sendRich(ctx, rc, content, rc.messageID) != nil {

@@ -426,6 +426,10 @@ func (p *Platform) processUpdate(ctx context.Context, update *models.Update) {
 		p.handleCallbackQuery(ctx, update.CallbackQuery)
 		return
 	}
+	if update.WidgetQuery != nil {
+		p.handleWidgetQuery(ctx, update.WidgetQuery)
+		return
+	}
 	if update.StoppedMessageGeneration != nil {
 		p.handleStoppedMessageGeneration(ctx, update.StoppedMessageGeneration)
 		return
@@ -435,6 +439,73 @@ func (p *Platform) processUpdate(ctx context.Context, update *models.Update) {
 		return
 	}
 	p.handleMessage(ctx, update.Message)
+}
+
+func (p *Platform) handleWidgetQuery(ctx context.Context, q *models.WidgetQuery) {
+	if q == nil {
+		return
+	}
+	chatID := q.From.ID
+	var chatType models.ChatType
+	chatTitle := ""
+	if q.Chat != nil && q.Chat.ID != 0 {
+		chatID = q.Chat.ID
+		chatType = q.Chat.Type
+		chatTitle = q.Chat.Title
+	}
+	if !p.chatLog.chatAllowed(chatID) {
+		slog.Debug("telegram: widget_query from chat outside allow_chats", "chat", chatID)
+		return
+	}
+	userID := strconv.FormatInt(q.From.ID, 10)
+	if !core.AllowList(p.allowFrom, userID) {
+		slog.Debug("telegram: widget_query from unauthorized user", "user", userID)
+		return
+	}
+
+	if bot, err := p.connectedBot("answer widget query"); err == nil {
+		if answerer, ok := bot.(widgetQueryAnswerer); ok {
+			ackCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+			if _, err := answerer.AnswerWidgetQuery(ackCtx, &tgbot.AnswerWidgetQueryParams{
+				WidgetQueryID: q.ID,
+				Data:          "ok",
+			}); err != nil {
+				slog.Debug("telegram: answerWidgetQuery failed", "error", err)
+			}
+			cancel()
+		}
+	}
+
+	data := strings.TrimSpace(q.Data)
+	if data == "" {
+		return
+	}
+	handler := p.messageHandler()
+	if handler == nil {
+		return
+	}
+	userName := q.From.Username
+	if userName == "" {
+		userName = strings.TrimSpace(q.From.FirstName + " " + q.From.LastName)
+	}
+	if chatType == models.ChatTypeGroup || chatType == models.ChatTypeSupergroup {
+		return
+	}
+	sessionKey := p.buildSessionKey(chatID, 0, q.From.ID)
+	channelKey := buildChannelKey(chatID, 0)
+	rctx := replyContext{chatID: chatID, threadID: 0, messageID: q.MessageID}
+
+	slog.Info("telegram: widget_query received", "chat", chatID, "user", userID, "msg_id", q.MessageID, "data_len", len(data))
+	handler(p, &core.Message{
+		SessionKey: sessionKey,
+		Platform:   "telegram",
+		UserID:     userID,
+		UserName:   userName,
+		ChatName:   chatTitle,
+		Content:    fmt.Sprintf("[telegram-widget action message_id=%d]: %s", q.MessageID, data),
+		ChannelKey: channelKey,
+		ReplyCtx:   rctx,
+	})
 }
 
 func (p *Platform) handleStoppedMessageGeneration(_ context.Context, stopped *models.MessageGenerationStopped) {

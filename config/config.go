@@ -120,6 +120,11 @@ type Config struct {
 	// setting so the reaper policy is consistent across projects; per-project
 	// configuration is intentionally not supported.
 	WorkspaceIdleTimeoutMins *int `toml:"workspace_idle_timeout_mins,omitempty"`
+	// MaxLiveAgentSessions caps the total number of concurrent live agent
+	// subprocesses across all projects in the process. When the cap is reached,
+	// the least-recently-used idle (non-keep-alive) session is evicted first, or
+	// incoming turns wait FIFO until a slot frees up. 0 or nil disables the cap.
+	MaxLiveAgentSessions *int `toml:"max_live_agent_sessions,omitempty"`
 	// Shell overrides the default shell used for /shell commands, cron exec,
 	// hooks, and webhook exec. On Unix the default is "sh"; on Windows it is
 	// "powershell.exe". Set to an absolute path (e.g. "/bin/zsh") to use a
@@ -518,6 +523,10 @@ type ProjectConfig struct {
 	// AgentSessionIdleTimeoutMins 在指定分钟数后关闭空闲的 live agent 进程，
 	// 同时保留已保存的 session ID，便于下一条消息继续恢复。0 或 nil 表示禁用。
 	AgentSessionIdleTimeoutMins *int `toml:"agent_session_idle_timeout_mins,omitempty"`
+	// KeepAliveSessions lists session keys exempt from both
+	// agent_session_idle_timeout_mins and global max_live_agent_sessions LRU
+	// eviction (e.g. a persistent session hosting in-process schedules).
+	KeepAliveSessions []string `toml:"keep_alive_sessions,omitempty"`
 	// IdleCompactMins compacts a live agent session that has been idle for this
 	// many minutes after a clean turn, while the prompt cache is still warm
 	// (Claude Code's one-hour TTL), so the next message does not re-write the
@@ -1184,6 +1193,9 @@ func (c *Config) validateInternal(permissive bool) error {
 	case "", "full", "summary", "none":
 	default:
 		return fmt.Errorf("config: relay.visibility must be \"full\", \"summary\", or \"none\"")
+	}
+	if c.MaxLiveAgentSessions != nil && *c.MaxLiveAgentSessions < 0 {
+		return fmt.Errorf("config: max_live_agent_sessions must be >= 0")
 	}
 	if len(c.Projects) == 0 {
 		return fmt.Errorf("config: at least one [[projects]] entry is required")

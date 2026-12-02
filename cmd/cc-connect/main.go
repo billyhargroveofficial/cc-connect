@@ -36,6 +36,10 @@ var (
 // it through the engine's reload closure. nil when the API server is disabled.
 var globalAPIServer *core.APIServer
 
+// globalLiveSessionPool enforces max_live_agent_sessions across all engines in
+// the process and can be dynamically resized by reloadConfig.
+var globalLiveSessionPool *core.LiveSessionPool
+
 // defaultResetOnIdleMins is applied when a project does not set
 // reset_on_idle_mins. After this many minutes of user inactivity, cc-connect
 // rotates to a fresh session for the next message instead of resuming the
@@ -369,6 +373,10 @@ func main() {
 
 	engines := make([]*core.Engine, 0, len(cfg.Projects))
 	effectiveWorkDirs := make([]string, 0, len(cfg.Projects))
+	globalLiveSessionPool = core.NewLiveSessionPool(derefInt(cfg.MaxLiveAgentSessions))
+	if limit := globalLiveSessionPool.Limit(); limit > 0 {
+		slog.Info("live session pool enabled", "max_live_agent_sessions", limit)
+	}
 
 	for _, proj := range cfg.Projects {
 		// Inject project-level run_as_user / run_as_env into the agent's
@@ -745,6 +753,8 @@ func main() {
 				engine.SetAgentSessionIdleTimeout(time.Duration(mins) * time.Minute)
 			}
 		}
+		engine.SetLiveSessionPool(globalLiveSessionPool)
+		engine.SetKeepAliveSessions(proj.KeepAliveSessions)
 
 		// Wire sender injection
 		if proj.SteerMidTurn != nil {
@@ -1803,6 +1813,9 @@ func reloadConfig(configPath, projName string, engine *core.Engine) (*core.Confi
 	if globalAPIServer != nil {
 		globalAPIServer.SetMaxAttachmentSize(resolveMaxAttachmentSize(cfg))
 	}
+	if globalLiveSessionPool != nil {
+		globalLiveSessionPool.SetLimit(derefInt(cfg.MaxLiveAgentSessions))
+	}
 
 	// Find the matching project
 	var proj *config.ProjectConfig
@@ -1877,6 +1890,7 @@ func reloadConfig(configPath, projName string, engine *core.Engine) (*core.Confi
 		// explicitly so those stale idle-close timers cannot fire later.
 		engine.SetAgentSessionIdleTimeout(0)
 	}
+	engine.SetKeepAliveSessions(proj.KeepAliveSessions)
 
 	// Reload instant reply
 	if cfg.InstantReply.Enabled != nil && *cfg.InstantReply.Enabled {

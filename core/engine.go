@@ -429,6 +429,13 @@ type Engine struct {
 	agentSessionIdleTimeoutNanos atomic.Int64
 	agentSessionIdleSeq          atomic.Uint64
 
+	// livePool enforces a process-global cap on concurrent live agent sessions
+	// with LRU idle eviction and FIFO waiting; keepAliveSessions exempts critical
+	// sessions (e.g. persistent schedule threads) from idle/LRU teardown.
+	livePool          *LiveSessionPool
+	keepAliveMu       sync.RWMutex
+	keepAliveSessions map[string]bool
+
 	// idle compaction: compact a live session shortly before the prompt cache
 	// expires. See scheduleIdleCompact.
 	idleCompactNanos     atomic.Int64
@@ -588,6 +595,7 @@ type interactiveState struct {
 	pendingMessages          []queuedMessage // messages queued while session was busy
 	approveAll               bool            // when true, auto-approve all permission requests for this session
 	fromVoice                bool            // true if current turn originated from voice transcription
+	turnActive               bool            // true while processInteractiveMessageWith owns an in-flight turn
 	sideText                 string
 	deleteMode               *deleteModeState
 	modelSwitch              *modelSwitchState
@@ -1143,6 +1151,106 @@ func (e *Engine) cancelAllAgentSessionIdleCloses() {
 	for _, state := range states {
 		e.cancelAgentSessionIdleClose(state)
 	}
+}
+
+// SetLiveSessionPool configures the process-global cap on live agent sessions.
+func (e *Engine) SetLiveSessionPool(pool *LiveSessionPool) {
+	e.livePool = pool
+}
+
+// SetKeepAliveSessions pins specific session keys so neither idle timeout nor
+// LRU pool eviction closes their live agent process.
+func (e *Engine) SetKeepAliveSessions(keys []string) {
+	m := make(map[string]bool, len(keys))
+	for _, k := range keys {
+		k = strings.TrimSpace(k)
+		if k != "" {
+			m[k] = true
+		}
+	}
+	e.keepAliveMu.Lock()
+	e.keepAliveSessions = m
+	e.keepAliveMu.Unlock()
+}
+
+func (e *Engine) isKeepAliveSession(sessionKey string) bool {
+	if sessionKey == "" {
+		return false
+	}
+	e.keepAliveMu.RLock()
+	ok := e.keepAliveSessions[sessionKey]
+	e.keepAliveMu.RUnlock()
+	return ok
+}
+
+func (e *Engine) livePoolKey(sessionKey string) string {
+	return e.name + "\x00" + sessionKey
+}
+
+func (e *Engine) acquireLiveSessionSlot(ctx context.Context, sessionKey string) error {
+	if e.livePool == nil {
+		return nil
+	}
+	return e.livePool.Acquire(ctx, e.livePoolKey(sessionKey), e.isKeepAliveSession(sessionKey), func() bool {
+		return e.evictIdleSession(sessionKey)
+	})
+}
+
+func (e *Engine) markLiveSessionIdle(sessionKey string) {
+	if e.livePool != nil {
+		e.livePool.MarkIdle(e.livePoolKey(sessionKey))
+	}
+}
+
+func (e *Engine) releaseLiveSessionSlot(sessionKey string) {
+	if e.livePool != nil {
+		e.livePool.Release(e.livePoolKey(sessionKey))
+	}
+}
+
+func (e *Engine) evictIdleSession(sessionKey string) bool {
+	e.interactiveMu.Lock()
+	state, ok := e.interactiveStates[sessionKey]
+	if !ok || state == nil {
+		e.interactiveMu.Unlock()
+		return true
+	}
+	state.mu.Lock()
+	if state.turnActive || state.pending != nil || len(state.pendingMessages) > 0 {
+		state.mu.Unlock()
+		e.interactiveMu.Unlock()
+		return false
+	}
+	agentSession := state.agentSession
+	state.agentSession = nil
+	if state.agentSessionIdleCancel != nil {
+		state.agentSessionIdleCancel()
+		state.agentSessionIdleCancel = nil
+		state.agentSessionIdleToken = 0
+	}
+	if state.idleCompactCancel != nil {
+		state.idleCompactCancel()
+		state.idleCompactCancel = nil
+		state.idleCompactToken = 0
+	}
+	closePlatform := state.platform
+	closeReplyCtx := state.replyCtx
+	state.mu.Unlock()
+	e.interactiveMu.Unlock()
+
+	if agentSession != nil {
+		slog.Info("live session pool: evicting LRU idle agent session", "project", e.name, "session_key", sessionKey)
+		e.stopUnsolicitedReader(state)
+		state.markStopped()
+		e.closeAgentSessionWithTimeout(sessionKey, agentSession, closePlatform, closeReplyCtx)
+	}
+
+	e.interactiveMu.Lock()
+	if cur, curOk := e.interactiveStates[sessionKey]; curOk && cur == state {
+		delete(e.interactiveStates, sessionKey)
+	}
+	e.interactiveMu.Unlock()
+	return true
 }
 
 // SetShowContextIndicator controls whether the reply footer's first line
@@ -2598,6 +2706,7 @@ func (e *Engine) Stop() error {
 			slog.Debug("engine.Stop: closing agent session", "session", key)
 			state.agentSession.Close()
 		}
+		e.releaseLiveSessionSlot(key)
 	}
 
 	if e.rateLimiter != nil {
@@ -4141,6 +4250,10 @@ func (e *Engine) processInteractiveMessageWith(p Platform, msg *Message, session
 	if agent != e.agent {
 		agentOverride = agent
 	}
+	if err := e.acquireLiveSessionSlot(e.ctx, interactiveKey); err != nil {
+		slog.Debug("live session pool acquire aborted", "session_key", interactiveKey, "error", err)
+		return
+	}
 	state := e.getOrCreateInteractiveStateWith(interactiveKey, p, msg.ReplyCtx, session, sessions, agentOverride, ccSessionKey)
 
 	// Set workspaceDir on the state for idle reaper identification
@@ -4161,14 +4274,29 @@ func (e *Engine) processInteractiveMessageWith(p Platform, msg *Message, session
 	state.replyCtx = msg.ReplyCtx
 	state.currentMessageID = msg.MessageID
 	state.currentTurnUserMessageTimeMs = msg.UserMessageTimeMs
+	if state.agentSession != nil {
+		state.turnActive = true
+	}
 	state.mu.Unlock()
 	stopRecallMonitor := e.startMessageRecallMonitor(interactiveKey)
 	defer stopRecallMonitor()
 
 	if state.agentSession == nil {
+		e.releaseLiveSessionSlot(interactiveKey)
 		e.reply(p, msg.ReplyCtx, e.i18n.T(MsgFailedToStartAgentSession))
 		return
 	}
+	defer func() {
+		state.mu.Lock()
+		state.turnActive = false
+		stillAlive := state.agentSession != nil && state.agentSession.Alive() && !state.stopped
+		state.mu.Unlock()
+		if stillAlive {
+			e.markLiveSessionIdle(interactiveKey)
+		} else {
+			e.releaseLiveSessionSlot(interactiveKey)
+		}
+	}()
 	e.cancelAgentSessionIdleClose(state)
 	e.cancelIdleCompact(state)
 
@@ -4737,6 +4865,7 @@ func (e *Engine) cleanupInteractiveState(sessionKey string, expected ...*interac
 	}
 	delete(e.interactiveStates, sessionKey)
 	e.interactiveMu.Unlock()
+	e.releaseLiveSessionSlot(sessionKey)
 }
 
 func (e *Engine) cancelAgentSessionIdleClose(state *interactiveState) {
@@ -4754,7 +4883,7 @@ func (e *Engine) cancelAgentSessionIdleClose(state *interactiveState) {
 }
 
 func (e *Engine) scheduleAgentSessionIdleClose(sessionKey string, state *interactiveState) {
-	if state == nil {
+	if state == nil || e.isKeepAliveSession(sessionKey) {
 		return
 	}
 	timeout := time.Duration(e.agentSessionIdleTimeoutNanos.Load())
@@ -4844,6 +4973,7 @@ func (e *Engine) cleanupInteractiveStateForIdleToken(sessionKey string, expected
 		delete(e.interactiveStates, sessionKey)
 	}
 	e.interactiveMu.Unlock()
+	e.releaseLiveSessionSlot(sessionKey)
 }
 
 // beginSessionClose registers an in-flight teardown for sessionKey and returns

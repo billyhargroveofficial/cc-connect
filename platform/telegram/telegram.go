@@ -29,10 +29,21 @@ func init() {
 }
 
 type replyContext struct {
-	chatID    int64
-	threadID  int
-	messageID int
+	chatID           int64
+	threadID         int
+	messageID        int
+	ephemeral        bool
+	receiverUserID   int64
+	replyEphemeralID int
 }
+
+// settingsSetter abstracts Bot API 10.5 SetMySettings for testability.
+// *tgbot.Bot satisfies this interface.
+type settingsSetter interface {
+	SetMySettings(ctx context.Context, params *tgbot.SetMySettingsParams) (bool, error)
+}
+
+var _ settingsSetter = (*tgbot.Bot)(nil)
 
 // telegramBot abstracts the Telegram bot API methods for testability.
 // *tgbot.Bot satisfies this interface.
@@ -115,6 +126,11 @@ type Platform struct {
 	noCommandMenu         bool   // command_menu = false
 	mentionOnly           bool   // mention_only = true: only @botname wakes the bot in groups
 	commandsFrom          string // commands_from: only these user IDs may run /commands; others are dropped silently
+	topicSidebar          bool   // topic_sidebar = true: enable topics + sidebar via SetMySettings (Bot API 10.5)
+	ephemeralCommands     []string
+	ephemeralCmdSet       map[string]bool
+	preferRichEphemeral   bool
+	onGenerationStopped   func(chatID int64, threadID int, draftID int)
 	httpClient            *http.Client
 
 	mu                  sync.RWMutex
@@ -198,10 +214,16 @@ func New(opts map[string]any) (core.Platform, error) {
 
 	mentionOnly, _ := opts["mention_only"].(bool)
 	commandsFrom, _ := opts["commands_from"].(string)
+	topicSidebar, _ := opts["topic_sidebar"].(bool)
+	ephRaw, _ := opts["ephemeral_commands"].(string)
+	ephemeralCommands, ephemeralCmdSet := parseEphemeralCommands(ephRaw)
 
 	return &Platform{
 		mentionOnly:           mentionOnly,
 		commandsFrom:          strings.TrimSpace(commandsFrom),
+		topicSidebar:          topicSidebar,
+		ephemeralCommands:     ephemeralCommands,
+		ephemeralCmdSet:       ephemeralCmdSet,
 		chatLog:               chatLog,
 		noCommandMenu:         noCommandMenu,
 		token:                 token,
@@ -287,7 +309,7 @@ func defaultNewBot(token string, onUpdate func(context.Context, *models.Update),
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
-	me, err := b.GetMe(ctx)
+	me, err := b.GetMeLegacy(ctx)
 	if err != nil {
 		return nil, nil, nil, fmt.Errorf("getMe: %w", err)
 	}
@@ -365,6 +387,7 @@ func (p *Platform) runConnection(ctx context.Context) error {
 	}
 
 	slog.Info("telegram: connected", "bot", me.Username)
+	p.applyBotSettings(ctx, b)
 	p.emitReady(gen)
 
 	// Start polling — blocks until ctx is cancelled or connection drops.
@@ -374,9 +397,37 @@ func (p *Platform) runConnection(ctx context.Context) error {
 	return nil
 }
 
+func (p *Platform) applyBotSettings(ctx context.Context, b telegramBot) {
+	if !p.topicSidebar {
+		return
+	}
+	setter, ok := b.(settingsSetter)
+	if !ok {
+		slog.Debug("telegram: client lacks SetMySettings, skipping topic_sidebar")
+		return
+	}
+	reqCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+	t := true
+	_, err := setter.SetMySettings(reqCtx, &tgbot.SetMySettingsParams{
+		HasTopicsEnabled:          &t,
+		AllowsUsersToCreateTopics: &t,
+		HasTopicSidebar:           &t,
+	})
+	if err != nil {
+		slog.Warn("telegram: setMySettings failed", "error", err)
+		return
+	}
+	slog.Info("telegram: bot topic_sidebar settings applied")
+}
+
 func (p *Platform) processUpdate(ctx context.Context, update *models.Update) {
 	if update.CallbackQuery != nil {
 		p.handleCallbackQuery(ctx, update.CallbackQuery)
+		return
+	}
+	if update.StoppedMessageGeneration != nil {
+		p.handleStoppedMessageGeneration(ctx, update.StoppedMessageGeneration)
 		return
 	}
 
@@ -384,6 +435,56 @@ func (p *Platform) processUpdate(ctx context.Context, update *models.Update) {
 		return
 	}
 	p.handleMessage(ctx, update.Message)
+}
+
+func (p *Platform) handleStoppedMessageGeneration(_ context.Context, stopped *models.MessageGenerationStopped) {
+	if stopped == nil {
+		return
+	}
+	if !p.chatLog.chatAllowed(stopped.Chat.ID) {
+		slog.Debug("telegram: stopped_message_generation from chat outside allow_chats", "chat", stopped.Chat.ID)
+		return
+	}
+	userID := "0"
+	if stopped.Chat.ID > 0 {
+		userID = strconv.FormatInt(stopped.Chat.ID, 10)
+	}
+	if !core.AllowList(p.allowFrom, userID) {
+		slog.Debug("telegram: stopped_message_generation from unauthorized user", "user", userID, "chat", stopped.Chat.ID)
+		return
+	}
+	if p.onGenerationStopped != nil {
+		p.onGenerationStopped(stopped.Chat.ID, stopped.MessageThreadID, stopped.DraftID)
+	}
+	isGroup := stopped.Chat.Type == models.ChatTypeGroup || stopped.Chat.Type == models.ChatTypeSupergroup
+	threadID := 0
+	if stopped.Chat.IsForum || !isGroup {
+		threadID = stopped.MessageThreadID
+	}
+	userName := stopped.Chat.Username
+	if userName == "" {
+		userName = strings.TrimSpace(stopped.Chat.FirstName + " " + stopped.Chat.LastName)
+	}
+	sessionUserID := stopped.Chat.ID
+	sessionKey := p.buildSessionKey(stopped.Chat.ID, threadID, sessionUserID)
+	channelKey := buildChannelKey(stopped.Chat.ID, threadID)
+	rctx := replyContext{chatID: stopped.Chat.ID, threadID: threadID}
+
+	handler := p.messageHandler()
+	if handler == nil {
+		return
+	}
+	slog.Info("telegram: stopped_message_generation received, dispatching /stop", "chat", stopped.Chat.ID, "thread", threadID, "draft_id", stopped.DraftID)
+	handler(p, &core.Message{
+		SessionKey: sessionKey,
+		Platform:   "telegram",
+		UserID:     userID,
+		UserName:   userName,
+		ChatName:   stopped.Chat.Title,
+		Content:    "/stop",
+		ChannelKey: channelKey,
+		ReplyCtx:   rctx,
+	})
 }
 
 func (p *Platform) handleMessage(ctx context.Context, msg *models.Message) {
@@ -433,6 +534,89 @@ func (p *Platform) handleMessage(ctx context.Context, msg *models.Message) {
 	if isGroup {
 		chatName = msg.Chat.Title
 	}
+	botName := p.botUsername()
+
+	// Bot API 10.3+ ephemeral messages: never log into chatLog, bypass
+	// mention_only and commands_from ONLY for configured ephemeral_commands,
+	// isolate session per user, and send an immediate ephemeral placeholder.
+	if msg.EphemeralMessageID != 0 {
+		if p.chatLog.ignored(msg.From.ID) {
+			slog.Info("telegram: ephemeral message from ignored user dropped", "chat", msg.Chat.ID, "user", msg.From.ID)
+			return
+		}
+		cmd, args, cmdDirected := parseBotCommand(msg.Text, botName)
+		if p.isEphemeralCommand(cmd) {
+			if !cmdDirected {
+				return
+			}
+		} else {
+			directed := !isGroup || p.groupReplyAll || p.isDirectedAtBot(msg)
+			if !directed {
+				slog.Debug("telegram: ephemeral group message not directed at bot", "chat", msg.Chat.ID)
+				return
+			}
+			if p.commandsFrom != "" && isCommand(msg) && !core.AllowList(p.commandsFrom, userID) {
+				slog.Info("telegram: ephemeral command from non-admin dropped", "chat", msg.Chat.ID, "user", msg.From.ID)
+				return
+			}
+		}
+
+		content := stripBotMention(msg.Text, botName)
+		switch cmd {
+		case "ask":
+			if strings.TrimSpace(args) == "" {
+				if bot, err := p.connectedBot("ephemeral ask usage"); err == nil {
+					if _, err := sendEphemeralMessage(ctx, bot, p.preferRichEphemeral, msg.Chat.ID, threadID, msg.From.ID, msg.EphemeralMessageID, ephemeralAskUsageHint, ephemeralAskUsageHint, nil); err != nil {
+						slog.Warn("telegram: send ephemeral usage hint failed", "error", err)
+					}
+				}
+				return
+			}
+			content = strings.TrimSpace(args)
+		case "tldr":
+			content = ephemeralTLDRPrompt
+			if strings.TrimSpace(args) != "" {
+				content += "\n" + strings.TrimSpace(args)
+			}
+		}
+		if strings.TrimSpace(content) == "" {
+			return
+		}
+
+		replyEphID := 0
+		if bot, err := p.connectedBot("ephemeral placeholder"); err == nil {
+			if sent, err := sendEphemeralMessage(ctx, bot, p.preferRichEphemeral, msg.Chat.ID, threadID, msg.From.ID, msg.EphemeralMessageID, ephemeralPlaceholderText, ephemeralPlaceholderText, nil); err != nil {
+				slog.Warn("telegram: ephemeral placeholder send failed", "error", err)
+			} else if sent != nil {
+				replyEphID = sent.EphemeralMessageID
+				if replyEphID == 0 {
+					replyEphID = sent.ID
+				}
+			}
+		}
+
+		ephSessionKey := buildEphemeralSessionKey(msg.Chat.ID, threadID, msg.From.ID)
+		ephRctx := replyContext{
+			chatID:           msg.Chat.ID,
+			threadID:         threadID,
+			messageID:        msg.ID,
+			ephemeral:        true,
+			receiverUserID:   msg.From.ID,
+			replyEphemeralID: replyEphID,
+		}
+		p.dispatchMessage(&core.Message{
+			SessionKey: ephSessionKey,
+			Platform:   "telegram",
+			UserID:     userID,
+			UserName:   userName,
+			ChatName:   chatName,
+			Content:    content,
+			MessageID:  strconv.Itoa(msg.EphemeralMessageID),
+			ChannelKey: channelKey,
+			ReplyCtx:   ephRctx,
+		}, msg)
+		return
+	}
 
 	directed := !isGroup || p.groupReplyAll || p.isDirectedAtBot(msg)
 	p.chatLog.record(msg, userName, directed)
@@ -453,7 +637,6 @@ func (p *Platform) handleMessage(ctx context.Context, msg *models.Message) {
 	if p.enableReactions {
 		go p.reactToMessage(ctx, msg.Chat.ID, msg.ID, "⚡")
 	}
-	botName := p.botUsername()
 
 	if msg.RichMessage != nil {
 		text, photos := incomingRichContent(msg.RichMessage)
@@ -624,7 +807,11 @@ func (p *Platform) dispatchMessage(msg *core.Message, tgMsg *models.Message) {
 	if tgMsg.Caption != "" {
 		msg.Content = enrichTextLinks(msg.Content, tgMsg.CaptionEntities)
 	}
-	if pending := p.chatLog.takePending(tgMsg.Chat.ID); pending != "" {
+	if rc, ok := msg.ReplyCtx.(replyContext); ok && rc.ephemeral {
+		if ephCtx := p.chatLog.ephemeralContext(tgMsg.Chat.ID); ephCtx != "" {
+			extras = append([]string{ephCtx}, extras...)
+		}
+	} else if pending := p.chatLog.takePending(tgMsg.Chat.ID); pending != "" {
 		extras = append([]string{pending}, extras...)
 	}
 	if len(extras) > 0 {
@@ -1078,6 +1265,10 @@ func (p *Platform) Reply(ctx context.Context, rctx any, content string) error {
 	if err != nil {
 		return err
 	}
+	if rc.ephemeral {
+		_, err := deliverEphemeral(ctx, bot, rc, false, content, "", nil)
+		return err
+	}
 
 	html := core.MarkdownToSimpleHTML(content)
 	params := &tgbot.SendMessageParams{
@@ -1124,6 +1315,10 @@ func (p *Platform) Send(ctx context.Context, rctx any, content string) error {
 	}
 	bot, err := p.connectedBot("send")
 	if err != nil {
+		return err
+	}
+	if rc.ephemeral {
+		_, err := deliverEphemeral(ctx, bot, rc, false, content, "", nil)
 		return err
 	}
 
@@ -1183,6 +1378,12 @@ func (p *Platform) SendImage(ctx context.Context, rctx any, img core.ImageAttach
 		MessageThreadID: rc.threadID,
 		Photo:           &models.InputFileUpload{Filename: name, Data: bytes.NewReader(img.Data)},
 	}
+	if rc.ephemeral {
+		if rc.receiverUserID == 0 {
+			return fmt.Errorf("telegram: ephemeral send image requires non-zero receiverUserID")
+		}
+		params.EphemeralMessageParameters = &models.EphemeralMessageParameters{ReceiverUserID: rc.receiverUserID}
+	}
 	if _, err := bot.SendPhoto(ctx, params); err != nil {
 		return fmt.Errorf("telegram: send image: %w", err)
 	}
@@ -1207,6 +1408,12 @@ func (p *Platform) SendFile(ctx context.Context, rctx any, file core.FileAttachm
 		ChatID:          rc.chatID,
 		MessageThreadID: rc.threadID,
 		Document:        &models.InputFileUpload{Filename: name, Data: bytes.NewReader(file.Data)},
+	}
+	if rc.ephemeral {
+		if rc.receiverUserID == 0 {
+			return fmt.Errorf("telegram: ephemeral send file requires non-zero receiverUserID")
+		}
+		params.EphemeralMessageParameters = &models.EphemeralMessageParameters{ReceiverUserID: rc.receiverUserID}
 	}
 	if _, err := bot.SendDocument(ctx, params); err != nil {
 		return fmt.Errorf("telegram: send file: %w", err)
@@ -1269,6 +1476,12 @@ func (p *Platform) sendVoice(ctx context.Context, rc replyContext, audio []byte,
 		MessageThreadID: rc.threadID,
 		Voice:           &models.InputFileUpload{Filename: "tts_audio." + telegramAudioFileExt(format), Data: bytes.NewReader(audio)},
 	}
+	if rc.ephemeral {
+		if rc.receiverUserID == 0 {
+			return fmt.Errorf("telegram: ephemeral send voice requires non-zero receiverUserID")
+		}
+		params.EphemeralMessageParameters = &models.EphemeralMessageParameters{ReceiverUserID: rc.receiverUserID}
+	}
 	if _, err := bot.SendVoice(ctx, params); err != nil {
 		return err
 	}
@@ -1284,6 +1497,12 @@ func (p *Platform) sendAudio(ctx context.Context, rc replyContext, audio []byte,
 		ChatID:          rc.chatID,
 		MessageThreadID: rc.threadID,
 		Audio:           &models.InputFileUpload{Filename: "tts_audio." + telegramAudioFileExt(format), Data: bytes.NewReader(audio)},
+	}
+	if rc.ephemeral {
+		if rc.receiverUserID == 0 {
+			return fmt.Errorf("telegram: ephemeral send audio requires non-zero receiverUserID")
+		}
+		params.EphemeralMessageParameters = &models.EphemeralMessageParameters{ReceiverUserID: rc.receiverUserID}
 	}
 	if _, err := bot.SendAudio(ctx, params); err != nil {
 		return err
@@ -1320,6 +1539,12 @@ func (p *Platform) SendWithButtons(ctx context.Context, rctx any, content string
 			btns = append(btns, models.InlineKeyboardButton{Text: b.Text, CallbackData: b.Data})
 		}
 		rows = append(rows, btns)
+	}
+
+	if rc.ephemeral {
+		markup := &models.InlineKeyboardMarkup{InlineKeyboard: rows}
+		_, err := deliverEphemeral(ctx, bot, rc, false, content, "", markup)
+		return err
 	}
 
 	html := core.MarkdownToSimpleHTML(content)
@@ -1361,6 +1586,9 @@ func (p *Platform) SendWithButtons(ctx context.Context, rctx any, content string
 
 // DeletePreviewMessage deletes a stale preview message so the caller can send a fresh one.
 func (p *Platform) DeletePreviewMessage(ctx context.Context, previewHandle any) error {
+	if _, ok := previewHandle.(*ephemeralPreviewHandle); ok {
+		return nil
+	}
 	h, ok := previewHandle.(*telegramPreviewHandle)
 	if !ok {
 		return fmt.Errorf("telegram: invalid preview handle type %T", previewHandle)
@@ -1404,11 +1632,13 @@ func (p *Platform) downloadFile(fileID string) ([]byte, error) {
 
 func (p *Platform) ReconstructReplyCtx(sessionKey string) (any, error) {
 	// Formats:
-	//   telegram:{chatID}                      - shared session, no topic
-	//   telegram:{chatID}:{threadID}           - shared session, with topic
-	//   telegram:{chatID}:{userID}             - per-user session, no topic
-	//   telegram:{chatID}:{threadID}:{userID}  - per-user session, with topic
-	parts := strings.SplitN(sessionKey, ":", 5)
+	//   telegram:{chatID}                                - shared session, no topic
+	//   telegram:{chatID}:{threadID}                     - shared session, with topic
+	//   telegram:{chatID}:{userID}                       - per-user session, no topic
+	//   telegram:{chatID}:{threadID}:{userID}            - per-user session, with topic
+	//   telegram:{chatID}:ephemeral:{userID}             - per-user ephemeral, no topic
+	//   telegram:{chatID}:{threadID}:ephemeral:{userID}  - per-user ephemeral, with topic
+	parts := strings.SplitN(sessionKey, ":", 6)
 	if len(parts) < 2 || parts[0] != "telegram" {
 		return nil, fmt.Errorf("telegram: invalid session key %q", sessionKey)
 	}
@@ -1431,10 +1661,25 @@ func (p *Platform) ReconstructReplyCtx(sessionKey string) (any, error) {
 		}
 		// else: telegram:{chatID}:{userID} — no threadID
 	case 4:
+		if parts[2] == "ephemeral" {
+			uid, uidErr := strconv.ParseInt(parts[3], 10, 64)
+			if uidErr == nil && uid != 0 {
+				return replyContext{chatID: chatID, ephemeral: true, receiverUserID: uid}, nil
+			}
+		}
 		// telegram:{chatID}:{threadID}:{userID}
 		threadID, err = strconv.Atoi(parts[2])
 		if err != nil {
 			slog.Warn("telegram: invalid thread ID", "raw", parts[2], "error", err)
+		}
+	case 5:
+		if parts[3] == "ephemeral" {
+			if tid, tidErr := strconv.Atoi(parts[2]); tidErr == nil {
+				threadID = tid
+			}
+			if uid, uidErr := strconv.ParseInt(parts[4], 10, 64); uidErr == nil && uid != 0 {
+				return replyContext{chatID: chatID, threadID: threadID, ephemeral: true, receiverUserID: uid}, nil
+			}
 		}
 	}
 
@@ -1457,6 +1702,24 @@ func (p *Platform) SendPreviewStart(ctx context.Context, rctx any, content strin
 	bot, err := p.connectedBot("send preview")
 	if err != nil {
 		return nil, err
+	}
+	if rc.ephemeral {
+		sent, err := deliverEphemeral(ctx, bot, rc, false, content, "", nil)
+		if err != nil {
+			return nil, err
+		}
+		ephID := rc.replyEphemeralID
+		if sent != nil && sent.EphemeralMessageID != 0 {
+			ephID = sent.EphemeralMessageID
+		} else if sent != nil && sent.ID != 0 && ephID == 0 {
+			ephID = sent.ID
+		}
+		return &ephemeralPreviewHandle{
+			chatID:             rc.chatID,
+			threadID:           rc.threadID,
+			receiverUserID:     rc.receiverUserID,
+			ephemeralMessageID: ephID,
+		}, nil
 	}
 
 	html := core.MarkdownToSimpleHTML(content)
@@ -1501,6 +1764,21 @@ func (p *Platform) SendPreviewStart(ctx context.Context, rctx any, content strin
 
 // UpdateMessage edits an existing message identified by previewHandle.
 func (p *Platform) UpdateMessage(ctx context.Context, previewHandle any, content string) error {
+	if eh, ok := previewHandle.(*ephemeralPreviewHandle); ok {
+		bot, err := p.connectedBot("update ephemeral message")
+		if err != nil {
+			return err
+		}
+		rc := replyContext{
+			chatID:           eh.chatID,
+			threadID:         eh.threadID,
+			ephemeral:        true,
+			receiverUserID:   eh.receiverUserID,
+			replyEphemeralID: eh.ephemeralMessageID,
+		}
+		_, err = deliverEphemeral(ctx, bot, rc, false, content, "", nil)
+		return err
+	}
 	h, ok := previewHandle.(*telegramPreviewHandle)
 	if !ok {
 		return fmt.Errorf("telegram: invalid preview handle type %T", previewHandle)
@@ -1621,7 +1899,7 @@ func (p *Platform) sendChunkedWithButtons(ctx context.Context, bot telegramBot, 
 // until the returned stop function is called.
 func (p *Platform) StartTyping(ctx context.Context, rctx any) (stop func()) {
 	rc, ok := rctx.(replyContext)
-	if !ok {
+	if !ok || rc.ephemeral {
 		return func() {}
 	}
 
@@ -1720,8 +1998,12 @@ func (p *Platform) RegisterCommands(commands []core.BotCommandInfo) error {
 	if err != nil {
 		return err
 	}
+	ctx := context.Background()
 	if p.noCommandMenu {
-		return p.deleteCommandMenu()
+		if err := p.deleteCommandMenu(); err != nil {
+			return err
+		}
+		return p.registerEphemeralCommands(ctx, bot)
 	}
 
 	// Telegram limits: max 100 commands; keep descriptions conservatively short
@@ -1748,15 +2030,36 @@ func (p *Platform) RegisterCommands(commands []core.BotCommandInfo) error {
 
 	if len(tgCommands) == 0 {
 		slog.Debug("telegram: no commands to register")
-		return nil
+		return p.registerEphemeralCommands(ctx, bot)
 	}
 
-	ctx := context.Background()
 	if _, err := bot.SetMyCommands(ctx, &tgbot.SetMyCommandsParams{Commands: tgCommands}); err != nil {
 		return fmt.Errorf("telegram: setMyCommands failed: %w", err)
 	}
 
 	slog.Info("telegram: registered bot commands", "count", len(tgCommands))
+	return p.registerEphemeralCommands(ctx, bot)
+}
+
+func (p *Platform) registerEphemeralCommands(ctx context.Context, bot telegramBot) error {
+	if len(p.ephemeralCommands) == 0 {
+		return nil
+	}
+	ephCmds := make([]models.BotCommand, 0, len(p.ephemeralCommands))
+	for _, cmd := range p.ephemeralCommands {
+		ephCmds = append(ephCmds, models.BotCommand{
+			Command:     cmd,
+			Description: ephemeralCommandDescription(cmd),
+			IsEphemeral: true,
+		})
+	}
+	if _, err := bot.SetMyCommands(ctx, &tgbot.SetMyCommandsParams{
+		Commands: ephCmds,
+		Scope:    &models.BotCommandScopeAllGroupChats{},
+	}); err != nil {
+		return fmt.Errorf("telegram: setMyCommands (ephemeral) failed: %w", err)
+	}
+	slog.Info("telegram: registered ephemeral group commands", "count", len(ephCmds))
 	return nil
 }
 

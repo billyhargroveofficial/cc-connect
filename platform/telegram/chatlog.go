@@ -251,6 +251,100 @@ func (cl *chatLog) takePending(chatID int64) string {
 	return "[Сообщения в чате с прошлого обращения к боту]\n" + strings.Join(lines, "\n") + "\n[Конец; ниже — обращение к боту]"
 }
 
+// ephemeralContext returns recent group context for ephemeral commands (/ask,
+// /tldr) without clearing the shared pending buffer for public turns.
+func (cl *chatLog) ephemeralContext(chatID int64) string {
+	if cl == nil {
+		return ""
+	}
+	limit := cl.injectMax
+	if limit <= 0 && cl.dir != "" {
+		limit = 50
+	}
+	if cl.dir != "" && limit > 0 {
+		if lines := cl.readRecentJSONL(chatID, limit); len(lines) > 0 {
+			return "[Недавние сообщения в чате]\n" + strings.Join(lines, "\n") + "\n[Конец; ниже — приватный запрос пользователя]"
+		}
+	}
+	if cl.injectMax <= 0 {
+		return ""
+	}
+	cl.mu.Lock()
+	q := append([]pendingMsg(nil), cl.pending[chatID]...)
+	cl.mu.Unlock()
+	if len(q) == 0 {
+		return ""
+	}
+	lines := make([]string, len(q))
+	for i, m := range q {
+		lines[i] = m.line
+		if m.audio {
+			if t := cl.transcript(chatID, m.id); t != "" {
+				lines[i] = strings.TrimRight(lines[i], " ") + " 🎙️ " + strings.ReplaceAll(truncateRunes(t, 1500), "\n", " ⏎ ")
+			}
+		}
+	}
+	return "[Недавние сообщения в чате]\n" + strings.Join(lines, "\n") + "\n[Конец; ниже — приватный запрос пользователя]"
+}
+
+func (cl *chatLog) readRecentJSONL(chatID int64, limit int) []string {
+	if cl.dir == "" || limit <= 0 {
+		return nil
+	}
+	path := filepath.Join(cl.dir, strconv.FormatInt(chatID, 10)+".jsonl")
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return nil
+	}
+	rawLines := strings.Split(strings.TrimSpace(string(data)), "\n")
+	var entries []chatLogEntry
+	for _, raw := range rawLines {
+		raw = strings.TrimSpace(raw)
+		if raw == "" {
+			continue
+		}
+		var e chatLogEntry
+		if json.Unmarshal([]byte(raw), &e) == nil {
+			entries = append(entries, e)
+		}
+	}
+	if len(entries) == 0 {
+		return nil
+	}
+	if len(entries) > limit {
+		entries = entries[len(entries)-limit:]
+	}
+	lines := make([]string, 0, len(entries))
+	for _, e := range entries {
+		ts := e.Date
+		if parsed, err := time.Parse(time.RFC3339, e.Date); err == nil {
+			ts = parsed.Format("15:04")
+		}
+		from := e.From
+		if from == "" {
+			from = strconv.FormatInt(e.FromID, 10)
+		}
+		line := fmt.Sprintf("[%s #%d] %s", ts, e.ID, from)
+		if e.Username != "" {
+			line += " (@" + e.Username + ")"
+		}
+		if e.ReplyTo != 0 {
+			line += fmt.Sprintf(" ↩#%d", e.ReplyTo)
+		}
+		if e.Kind != "" && e.Kind != "text" {
+			line += " [" + e.Kind + "]"
+		}
+		line += ": " + strings.ReplaceAll(truncateRunes(e.Text, 1500), "\n", " ⏎ ")
+		if e.Kind == "voice" || e.Kind == "video_note" {
+			if t := cl.transcript(chatID, e.ID); t != "" {
+				line = strings.TrimRight(line, " ") + " 🎙️ " + strings.ReplaceAll(truncateRunes(t, 1500), "\n", " ⏎ ")
+			}
+		}
+		lines = append(lines, line)
+	}
+	return lines
+}
+
 // replyTranscript returns the transcript of the voice message or video note
 // msg replies to, waiting briefly if it was sent moments ago.
 func (cl *chatLog) replyTranscript(msg *models.Message) string {

@@ -6,6 +6,8 @@ import (
 	"log/slog"
 	"regexp"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/chenhg5/cc-connect/core"
@@ -58,10 +60,22 @@ var _ richSender = (*tgbot.Bot)(nil)
 
 type richPlatform struct {
 	*Platform
-	localMediaDirs []string // rich_local_media_dirs: local images allowed inline (rich_media.go)
-	noDetails      bool     // rich_no_details: render <details> blocks as a bold heading plus text
-	maxLength      int      // rich_max_length: cut longer replies at a paragraph boundary (runes, footer kept)
+	localMediaDirs    []string // rich_local_media_dirs: local images allowed inline (rich_media.go)
+	noDetails         bool     // rich_no_details: render <details> blocks as a bold heading plus text
+	maxLength         int      // rich_max_length: cut longer replies at a paragraph boundary (runes, footer kept)
+	draftStream       bool     // rich_draft_stream: Bot API 10.5 SendRichMessageDraft in private chats
+	toolDetails       bool     // rich_tool_details: prepend collapsed <details> of completed tools on final reply
+	progressStyle     string   // preserves "card" when configured on telegram-rich
+	keepaliveInterval time.Duration
+
+	nextDraftID    atomic.Int64
+	draftMu        sync.Mutex
+	activeDrafts   map[draftKey]*richDraftState
+	completedTools map[draftKey]completedToolsEntry
+	groupLastEdit  map[draftKey]time.Time
 }
+
+var _ core.ProgressCardPayloadSupport = (*richPlatform)(nil)
 
 // NewRich builds the rich-rendering Telegram platform. It accepts exactly the
 // same options as the plain "telegram" platform.
@@ -74,8 +88,19 @@ func NewRich(opts map[string]any) (core.Platform, error) {
 	if !ok {
 		return nil, fmt.Errorf("telegram-rich: unexpected base platform type %T", base)
 	}
-	rp := &richPlatform{Platform: p, localMediaDirs: parseRichLocalMediaDirs(opts)}
+	rp := &richPlatform{
+		Platform:       p,
+		localMediaDirs: parseRichLocalMediaDirs(opts),
+		activeDrafts:   make(map[draftKey]*richDraftState),
+		completedTools: make(map[draftKey]completedToolsEntry),
+		groupLastEdit:  make(map[draftKey]time.Time),
+	}
 	rp.noDetails, _ = opts["rich_no_details"].(bool)
+	rp.draftStream, _ = opts["rich_draft_stream"].(bool)
+	rp.toolDetails, _ = opts["rich_tool_details"].(bool)
+	if v, ok := opts["progress_style"].(string); ok && strings.EqualFold(strings.TrimSpace(v), "card") {
+		rp.progressStyle = "card"
+	}
 	switch v := opts["rich_max_length"].(type) {
 	case int64:
 		rp.maxLength = int(v)
@@ -84,6 +109,8 @@ func NewRich(opts map[string]any) (core.Platform, error) {
 	case float64:
 		rp.maxLength = int(v)
 	}
+	p.preferRichEphemeral = true
+	p.onGenerationStopped = rp.cancelDraftByStop
 	return rp, nil
 }
 
@@ -100,6 +127,14 @@ func (r *richPlatform) Name() string { return "telegram" }
 // hard break restores parity for the rich path. Fenced code blocks are left
 // untouched, blank lines already separate paragraphs, and lines that end in a
 // hard break (or backslash) are skipped, so the transform is idempotent.
+func isHTMLDetailsTagLine(trimmed string) bool {
+	lower := strings.ToLower(trimmed)
+	return strings.HasPrefix(lower, "<details") ||
+		strings.HasPrefix(lower, "</details") ||
+		strings.HasPrefix(lower, "<summary") ||
+		strings.HasPrefix(lower, "</summary")
+}
+
 func markdownHardBreaks(md string) string {
 	lines := strings.Split(md, "\n")
 	inFence := false
@@ -112,7 +147,11 @@ func markdownHardBreaks(md string) string {
 		if inFence || trimmed == "" {
 			continue
 		}
-		if strings.TrimSpace(lines[i+1]) == "" {
+		nextTrimmed := strings.TrimSpace(lines[i+1])
+		if nextTrimmed == "" {
+			continue
+		}
+		if isHTMLDetailsTagLine(trimmed) || isHTMLDetailsTagLine(nextTrimmed) {
 			continue
 		}
 		if strings.HasSuffix(lines[i], "  ") || strings.HasSuffix(lines[i], "\\") {
@@ -176,13 +215,58 @@ func (r *richPlatform) sendRich(ctx context.Context, rc replyContext, content st
 // the rich overrides below are dead code, even though the engine really does
 // hold a *richPlatform.
 func (r *richPlatform) Start(handler core.MessageHandler) error {
+	if r.Platform != nil {
+		r.Platform.preferRichEphemeral = true
+		r.Platform.onGenerationStopped = r.cancelDraftByStop
+	}
 	return r.Platform.Start(func(_ core.Platform, msg *core.Message) {
 		handler(r, msg)
 	})
 }
 
+func (r *richPlatform) Stop() error {
+	r.stopAllDrafts()
+	return r.Platform.Stop()
+}
+
+func (r *richPlatform) ProgressStyle() string {
+	if r != nil && r.progressStyle != "" {
+		return r.progressStyle
+	}
+	return r.Platform.ProgressStyle()
+}
+
+func (r *richPlatform) SupportsProgressCardPayload() bool { return true }
+
+func (r *richPlatform) prependDraftToolsIfNeeded(rc replyContext, content string) string {
+	if r == nil || rc.ephemeral || rc.chatID <= 0 || !r.draftStream {
+		return content
+	}
+	items, elapsed := r.consumeDraftTools(rc.chatID, rc.threadID)
+	if !r.toolDetails || r.noDetails || len(items) == 0 {
+		return content
+	}
+	if _, isPayload := core.ParseProgressCardPayload(content); isPayload {
+		return content
+	}
+	details := formatCompletedToolsDetails(items, elapsed)
+	if details == "" {
+		return content
+	}
+	return details + "\n\n" + content
+}
+
 func (r *richPlatform) Send(ctx context.Context, rctx any, content string) error {
 	if rc, ok := rctx.(replyContext); ok {
+		if rc.ephemeral {
+			bot, err := r.connectedBot("rich ephemeral send")
+			if err != nil {
+				return err
+			}
+			_, err = deliverEphemeral(ctx, bot, rc, true, content, r.richEditMarkdown(content), nil)
+			return err
+		}
+		content = r.prependDraftToolsIfNeeded(rc, content)
 		if r.sendRich(ctx, rc, content, 0) != nil {
 			return nil
 		}
@@ -192,6 +276,15 @@ func (r *richPlatform) Send(ctx context.Context, rctx any, content string) error
 
 func (r *richPlatform) Reply(ctx context.Context, rctx any, content string) error {
 	if rc, ok := rctx.(replyContext); ok {
+		if rc.ephemeral {
+			bot, err := r.connectedBot("rich ephemeral reply")
+			if err != nil {
+				return err
+			}
+			_, err = deliverEphemeral(ctx, bot, rc, true, content, r.richEditMarkdown(content), nil)
+			return err
+		}
+		content = r.prependDraftToolsIfNeeded(rc, content)
 		if r.sendRich(ctx, rc, content, rc.messageID) != nil {
 			return nil
 		}
@@ -199,24 +292,111 @@ func (r *richPlatform) Reply(ctx context.Context, rctx any, content string) erro
 	return r.Platform.Reply(ctx, rctx, content)
 }
 
-// SendPreviewStart opens the streaming preview as a rich message, so a reply
-// short enough to arrive in a single frame is still rendered richly.
+func (r *richPlatform) SendWithButtons(ctx context.Context, rctx any, content string, buttons [][]core.ButtonOption) error {
+	if rc, ok := rctx.(replyContext); ok && rc.ephemeral {
+		bot, err := r.connectedBot("rich ephemeral buttons")
+		if err != nil {
+			return err
+		}
+		var rows [][]models.InlineKeyboardButton
+		for _, row := range buttons {
+			var btns []models.InlineKeyboardButton
+			for _, b := range row {
+				btns = append(btns, models.InlineKeyboardButton{Text: b.Text, CallbackData: b.Data})
+			}
+			rows = append(rows, btns)
+		}
+		_, err = deliverEphemeral(ctx, bot, rc, true, content, r.richEditMarkdown(content), &models.InlineKeyboardMarkup{InlineKeyboard: rows})
+		return err
+	}
+	return r.Platform.SendWithButtons(ctx, rctx, content, buttons)
+}
+
+// SendPreviewStart opens the streaming preview as a rich draft (in private chats
+// with rich_draft_stream) or a rich message, so a reply short enough to arrive
+// in a single frame is still rendered richly.
 func (r *richPlatform) SendPreviewStart(ctx context.Context, rctx any, content string) (any, error) {
 	if rc, ok := rctx.(replyContext); ok {
+		if rc.ephemeral {
+			rawText := content
+			if payload, isPayload := core.ParseProgressCardPayload(content); isPayload {
+				rawText = renderProgressCardRichMarkdown(payload)
+			}
+			bot, err := r.connectedBot("rich ephemeral preview")
+			if err != nil {
+				return nil, err
+			}
+			sent, err := deliverEphemeral(ctx, bot, rc, true, rawText, r.richEditMarkdown(rawText), nil)
+			if err != nil {
+				return nil, err
+			}
+			ephID := rc.replyEphemeralID
+			if sent != nil && sent.EphemeralMessageID != 0 {
+				ephID = sent.EphemeralMessageID
+			} else if sent != nil && sent.ID != 0 && ephID == 0 {
+				ephID = sent.ID
+			}
+			return &ephemeralPreviewHandle{
+				chatID:             rc.chatID,
+				threadID:           rc.threadID,
+				receiverUserID:     rc.receiverUserID,
+				ephemeralMessageID: ephID,
+			}, nil
+		}
+
+		if rc.chatID > 0 && r.draftStream {
+			if handle, err := r.startOrUpdateDraft(ctx, rc, content); err == nil {
+				return handle, nil
+			} else {
+				slog.Warn("telegram-rich: SendRichMessageDraft failed, falling back to message preview", "error", err)
+			}
+		}
+
+		if payload, isPayload := core.ParseProgressCardPayload(content); isPayload {
+			content = renderProgressCardRichMarkdown(payload)
+			r.markGroupProgressSent(rc.chatID, rc.threadID)
+		}
 		if sent := r.sendRich(ctx, rc, content, 0); sent != nil {
 			return &telegramPreviewHandle{chatID: rc.chatID, threadID: rc.threadID, messageID: sent.ID}, nil
 		}
+		return r.Platform.SendPreviewStart(ctx, rctx, content)
 	}
 	return r.Platform.SendPreviewStart(ctx, rctx, content)
 }
 
-// UpdateMessage edits the streaming preview in place. With
-// progress_style = "compact" this carries the final answer, so it is the
-// override that actually decides how the result looks.
+// UpdateMessage edits the streaming preview in place.
 func (r *richPlatform) UpdateMessage(ctx context.Context, previewHandle any, content string) error {
+	if dh, ok := previewHandle.(*richDraftHandle); ok {
+		return r.updateDraft(ctx, dh, content)
+	}
+	if eh, ok := previewHandle.(*ephemeralPreviewHandle); ok {
+		rawText := content
+		if payload, isPayload := core.ParseProgressCardPayload(content); isPayload {
+			rawText = renderProgressCardRichMarkdown(payload)
+		}
+		bot, err := r.connectedBot("rich ephemeral update")
+		if err != nil {
+			return err
+		}
+		rc := replyContext{
+			chatID:           eh.chatID,
+			threadID:         eh.threadID,
+			ephemeral:        true,
+			receiverUserID:   eh.receiverUserID,
+			replyEphemeralID: eh.ephemeralMessageID,
+		}
+		_, err = deliverEphemeral(ctx, bot, rc, true, rawText, r.richEditMarkdown(rawText), nil)
+		return err
+	}
 	h, ok := previewHandle.(*telegramPreviewHandle)
 	if !ok || strings.TrimSpace(content) == "" {
 		return r.Platform.UpdateMessage(ctx, previewHandle, content)
+	}
+	if payload, isPayload := core.ParseProgressCardPayload(content); isPayload {
+		if r.shouldThrottleGroupProgress(h.chatID, h.threadID, payload) {
+			return nil
+		}
+		content = renderProgressCardRichMarkdown(payload)
 	}
 	bot, err := r.connectedBot("rich update")
 	if err != nil {
@@ -242,6 +422,14 @@ func (r *richPlatform) UpdateMessage(ctx context.Context, previewHandle any, con
 	return r.Platform.UpdateMessage(ctx, previewHandle, content)
 }
 
+func (r *richPlatform) DeletePreviewMessage(ctx context.Context, previewHandle any) error {
+	if dh, ok := previewHandle.(*richDraftHandle); ok {
+		r.cancelDraft(draftKey{chatID: dh.chatID, threadID: dh.threadID}, true)
+		return nil
+	}
+	return r.Platform.DeletePreviewMessage(ctx, previewHandle)
+}
+
 // richMaxMessageLength keeps a reply in one Rich Message (limit 32768) with
 // headroom for the reply footer, instead of the engine's default 4000-char
 // split that breaks long answers into several messages.
@@ -250,10 +438,15 @@ const richMaxMessageLength = 30000
 // MaxMessageLength implements core.MessageLengthLimiter.
 func (r *richPlatform) MaxMessageLength() int { return richMaxMessageLength }
 
-// ProgressUpdateInterval implements core.ProgressUpdateThrottler: Telegram
-// limits a group to ~20 messages (edits included) per minute, and subagent
-// activity can produce many progress events quickly.
-func (r *richPlatform) ProgressUpdateInterval() time.Duration { return 3 * time.Second }
+// ProgressUpdateInterval implements core.ProgressUpdateThrottler: 1s when
+// streaming via native drafts in private chats, 3s otherwise (and group edits
+// are additionally throttled to 3s in UpdateMessage).
+func (r *richPlatform) ProgressUpdateInterval() time.Duration {
+	if r != nil && r.draftStream {
+		return 1 * time.Second
+	}
+	return 3 * time.Second
+}
 
 // richEditMarkdown prepares an edit body: edits cannot carry uploads, so local
 // images degrade to their alt text.
